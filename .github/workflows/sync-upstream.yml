@@ -1,0 +1,122 @@
+name: Sync Upstream (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '要同步的本地分支'
+        required: true
+        type: choice
+        options:
+          - 21.02-mtk7981
+          - 24.10-mtk7981
+          - 25.12-mtk7981
+          - openwrt-21.02
+          - openwrt-24.10
+          - openwrt-25.12
+          - all
+        default: all
+      mode:
+        description: '同步方式：merge=合并上游(保留本地提交) / reset=清空重置为上游(丢弃本地提交)'
+        required: true
+        type: choice
+        options:
+          - merge
+          - reset
+        default: merge
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        run: |
+          # branch -> "upstream_url upstream_branch"
+          declare -A MAP=(
+            [21.02-mtk7981]="https://github.com/hanwckf/immortalwrt-mt798x.git openwrt-21.02"
+            [24.10-mtk7981]="https://github.com/padavanonly/immortalwrt-mt798x-6.6.git openwrt-24.10-6.6"
+            [25.12-mtk7981]="https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git 25.12"
+            [openwrt-21.02]="https://github.com/openwrt/openwrt.git openwrt-21.02"
+            [openwrt-24.10]="https://github.com/openwrt/openwrt.git openwrt-24.10"
+            [openwrt-25.12]="https://github.com/openwrt/openwrt.git openwrt-25.12"
+          )
+          if [ "${{ inputs.branch }}" = "all" ]; then
+            LIST="21.02-mtk7981 24.10-mtk7981 25.12-mtk7981 openwrt-21.02 openwrt-24.10 openwrt-25.12"
+          else
+            LIST="${{ inputs.branch }}"
+          fi
+          ITEMS=""
+          for b in $LIST; do
+            read -r url ub <<< "${MAP[$b]}"
+            ITEMS="$ITEMS{\"branch\":\"$b\",\"url\":\"$url\",\"upstream\":\"$ub\"},"
+          done
+          echo "matrix={\"include\":[${ITEMS%,}]}" >> "$GITHUB_OUTPUT"
+
+  sync:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: ${{ matrix.branch }} (${{ inputs.mode }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "${{ matrix.url }}"
+          git fetch upstream "${{ matrix.upstream }}"
+
+      - name: Sync (reset mode)
+        if: inputs.mode == 'reset'
+        run: |
+          echo "=== 重置 ${{ matrix.branch }} 到上游 ${{ matrix.upstream }} ==="
+          BEFORE=$(git rev-parse HEAD)
+          git reset --hard "upstream/${{ matrix.upstream }}"
+          AFTER=$(git rev-parse HEAD)
+          if [ "$BEFORE" = "$AFTER" ]; then
+            echo "已是最新，无需推送"
+            echo "## ✅ ${{ matrix.branch }} 已是上游最新 ($AFTER)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push --force origin "HEAD:${{ matrix.branch }}"
+          {
+            echo "## 🔄 ${{ matrix.branch }} 已重置为上游最新"
+            echo "- 旧 HEAD: \`$BEFORE\`（如需恢复，从本地备份或 Actions 日志找回）"
+            echo "- 新 HEAD: \`$AFTER\` = ${{ matrix.url }} @ ${{ matrix.upstream }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sync (merge mode)
+        if: inputs.mode == 'merge'
+        run: |
+          echo "=== 合并上游 ${{ matrix.upstream }} 到 ${{ matrix.branch }} ==="
+          if git merge --no-edit "upstream/${{ matrix.upstream }}"; then
+            if git push origin "HEAD:${{ matrix.branch }}"; then
+              echo "## ✅ ${{ matrix.branch }} 合并上游成功并已推送" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "## ⚠️ ${{ matrix.branch }} 合并成功但推送失败" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          else
+            git merge --abort
+            {
+              echo "## ❌ ${{ matrix.branch }} 合并冲突，已中止（未改动远程）"
+              echo "可改用 reset 模式强制对齐上游，或本地手动解决冲突。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
